@@ -9,6 +9,68 @@ const publicUser = (user) => {
   return safeUser;
 };
 
+function logLoginFailure(reason, details = {}) {
+  console.warn(
+    JSON.stringify({
+      event: "auth.login_failed",
+      reason,
+      ...details,
+    }),
+  );
+}
+
+const phoneIdentifierPattern = /^(?=.*\d)\+?[\d\s().-]+$/;
+const validEmailPattern = /^\S+@\S+\.\S+$/;
+const invalidCredentialsMessage =
+  "Incorrect email or password. Double-check for typos or Caps Lock and try again.";
+const rateLimitedMessage =
+  "Too many failed sign-in attempts. Please wait a few minutes before trying again.";
+
+function createLoginError(message, statusCode) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+}
+
+function getSupabaseLoginFailure(error) {
+  const code = String(error.code || "").toLowerCase();
+  const status = Number(error.status);
+
+  if (status === 429 || code === "over_request_rate_limit") {
+    return {
+      reason: "rate_limited",
+      statusCode: 429,
+      message: rateLimitedMessage,
+    };
+  }
+  if (code === "email_not_confirmed") {
+    return {
+      reason: "email_not_confirmed",
+      statusCode: 403,
+      message: "Your email address has not been verified yet. Please check your inbox or contact an admin.",
+    };
+  }
+  if (code === "invalid_credentials") {
+    return {
+      reason: "invalid_credentials",
+      statusCode: 401,
+      message: invalidCredentialsMessage,
+    };
+  }
+  if (status >= 500) {
+    return {
+      reason: "supabase_auth_unavailable",
+      statusCode: 503,
+      message: "Sign-in is temporarily unavailable. Please try again shortly.",
+    };
+  }
+  return {
+    reason: "supabase_auth_rejected",
+    statusCode: 401,
+    message: invalidCredentialsMessage,
+  };
+}
+
 const accountSetupFields = [
   "fundingBankName",
   "fundingAccountHolderName",
@@ -34,9 +96,11 @@ export function getInitialAccountStatus(accountType) {
 
 export function assertAccountIsNotDeactivated(user) {
   if (user?.status === "DEACTIVATED") {
-    const error = new Error("This account is not active. Contact an administrator for assistance.");
-    error.statusCode = 403;
-    throw error;
+    logLoginFailure("account_deactivated");
+    throw createLoginError(
+      "Your account has been deactivated. Please contact your administrator.",
+      403,
+    );
   }
 }
 
@@ -199,25 +263,41 @@ export async function completeAccountSetup(userId, input) {
   return publicUser(updatedUser);
 }
 
-export async function loginUser(input) {
+export async function loginUser(
+  input,
+  { supabaseAdmin = getSupabaseAdmin(), userRepository = prisma.user } = {},
+) {
   const email = String(input.email || "").trim().toLowerCase();
   const password = String(input.password || "");
-  if (!email || !password) {
-    const error = new Error("Email and password are required.");
-    error.statusCode = 400;
-    throw error;
+  if (!email) {
+    throw createLoginError("Please enter your email address.", 400);
+  }
+  if (!email.includes("@") && phoneIdentifierPattern.test(email)) {
+    throw createLoginError(
+      "Please sign in using your registered email address, not your phone number.",
+      400,
+    );
+  }
+  if (!validEmailPattern.test(email)) {
+    throw createLoginError("Please enter a valid email address.", 400);
+  }
+  if (!password) {
+    throw createLoginError("Please enter your password.", 400);
   }
 
-  const supabaseAdmin = getSupabaseAdmin();
   if (supabaseAdmin) {
     const { data, error } = await supabaseAdmin.auth.signInWithPassword({ email, password });
     if (error) {
-      const authError = new Error("Invalid email or password.");
-      authError.statusCode = 401;
-      throw authError;
+      const failure = getSupabaseLoginFailure(error);
+      logLoginFailure(failure.reason, {
+        providerCode: error.code || null,
+        providerStatus: error.status || null,
+      });
+      throw createLoginError(failure.message, failure.statusCode);
     }
     const profile = await findUserByAuthIdentity(data.user);
     if (!profile) {
+      logLoginFailure("ops_profile_not_found");
       const profileError = new Error("Your account profile is not configured.");
       profileError.statusCode = 403;
       throw profileError;
@@ -226,11 +306,23 @@ export async function loginUser(input) {
     return { user: publicUser(profile), session: data.session };
   }
 
-  const user = await prisma.user.findUnique({ where: { email } });
-  if (!user || !user.passwordHash || !(await bcrypt.compare(password, user.passwordHash))) {
-    const error = new Error("Invalid email or password.");
-    error.statusCode = 401;
-    throw error;
+  const user = await userRepository.findUnique({ where: { email } });
+  const failureReason = !user
+    ? "local_user_not_found"
+    : !user.passwordHash
+      ? "local_password_hash_missing"
+      : !(await bcrypt.compare(password, user.passwordHash))
+        ? "local_password_mismatch"
+        : null;
+  if (failureReason) {
+    logLoginFailure(failureReason);
+    if (failureReason === "local_password_hash_missing") {
+      throw createLoginError(
+        "Password sign-in is not configured for this account. Please contact your administrator.",
+        403,
+      );
+    }
+    throw createLoginError(invalidCredentialsMessage, 401);
   }
   assertAccountIsNotDeactivated(user);
   return { user: publicUser(user), session: null };
