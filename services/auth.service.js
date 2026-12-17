@@ -19,6 +19,16 @@ function logLoginFailure(reason, details = {}) {
   );
 }
 
+function logPasswordResetFailure(reason, details = {}) {
+  console.warn(
+    JSON.stringify({
+      event: "auth.password_reset_failed",
+      reason,
+      ...details,
+    }),
+  );
+}
+
 const phoneIdentifierPattern = /^(?=.*\d)\+?[\d\s().-]+$/;
 const validEmailPattern = /^\S+@\S+\.\S+$/;
 const invalidCredentialsMessage =
@@ -69,6 +79,45 @@ function getSupabaseLoginFailure(error) {
     statusCode: 401,
     message: invalidCredentialsMessage,
   };
+}
+
+function passwordResetError(message, statusCode) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+}
+
+async function readSupabaseResponse(response) {
+  const payload = await response.json().catch(() => ({}));
+  if (response.ok) return payload;
+
+  const providerCode = String(payload.code || payload.error_code || "").toLowerCase();
+  const reason =
+    response.status === 429 || providerCode.includes("rate_limit")
+      ? "rate_limited"
+      : response.status === 400 || response.status === 401
+        ? "invalid_or_expired_recovery_token"
+        : "supabase_auth_error";
+  logPasswordResetFailure(reason, {
+    providerCode: providerCode || null,
+    providerStatus: response.status,
+  });
+  if (response.status === 429 || providerCode.includes("rate_limit")) {
+    throw passwordResetError(
+      "Too many attempts. Please wait a few minutes before requesting another password update.",
+      429,
+    );
+  }
+  if (response.status === 400 || response.status === 401) {
+    throw passwordResetError(
+      "This recovery link is invalid or has expired. Request a new password reset email.",
+      400,
+    );
+  }
+  throw passwordResetError(
+    "Password updates are temporarily unavailable. Please try again later.",
+    503,
+  );
 }
 
 const accountSetupFields = [
@@ -326,6 +375,90 @@ export async function loginUser(
   }
   assertAccountIsNotDeactivated(user);
   return { user: publicUser(user), session: null };
+}
+
+export async function resetUserPassword(
+  input,
+  {
+    fetchImpl = fetch,
+    supabaseUrl = process.env.SUPABASE_URL,
+    publishableKey = process.env.SUPABASE_PUBLISHABLE_KEY,
+  } = {},
+) {
+  const password = String(input.password || "");
+  const accessToken = String(input.access_token || "").trim();
+  const tokenHash = String(input.token_hash || "").trim();
+  const code = String(input.code || "").trim();
+  const codeVerifier = String(input.code_verifier || "").trim();
+  const providedCredentials = [accessToken, tokenHash, code].filter(Boolean).length;
+
+  if (password.length < 6) {
+    throw passwordResetError("Password must be at least 6 characters.", 400);
+  }
+  if (providedCredentials !== 1 || (code && !codeVerifier)) {
+    throw passwordResetError(
+      "The recovery link is missing a valid token. Request a new password reset email.",
+      400,
+    );
+  }
+  if (!supabaseUrl || !publishableKey) {
+    logPasswordResetFailure("supabase_auth_not_configured");
+    throw passwordResetError(
+      "Password updates are not configured. Please contact your administrator.",
+      503,
+    );
+  }
+
+  const authUrl = `${supabaseUrl.replace(/\/+$/, "")}/auth/v1`;
+  const headers = {
+    apikey: publishableKey,
+    "Content-Type": "application/json",
+  };
+  let recoveryAccessToken = accessToken;
+
+  if (tokenHash) {
+    const verification = await readSupabaseResponse(
+      await fetchImpl(`${authUrl}/verify`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ token_hash: tokenHash, type: "recovery" }),
+      }),
+    );
+    recoveryAccessToken = String(verification.access_token || "");
+  } else if (code) {
+    const exchange = await readSupabaseResponse(
+      await fetchImpl(`${authUrl}/token?grant_type=pkce`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          auth_code: code,
+          code_verifier: codeVerifier,
+        }),
+      }),
+    );
+    recoveryAccessToken = String(exchange.access_token || "");
+  }
+
+  if (!recoveryAccessToken) {
+    logPasswordResetFailure("recovery_session_missing");
+    throw passwordResetError(
+      "This recovery link is invalid or has expired. Request a new password reset email.",
+      400,
+    );
+  }
+
+  await readSupabaseResponse(
+    await fetchImpl(`${authUrl}/user`, {
+      method: "PATCH",
+      headers: {
+        ...headers,
+        Authorization: `Bearer ${recoveryAccessToken}`,
+      },
+      body: JSON.stringify({ password }),
+    }),
+  );
+
+  return { message: "Your password has been updated." };
 }
 
 export async function getRegistrationOptions() {

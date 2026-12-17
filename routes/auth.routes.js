@@ -1,5 +1,11 @@
 import { Router } from "express";
-import { completeAccountSetup, getRegistrationOptions, loginUser, registerUser } from "../services/auth.service.js";
+import {
+  completeAccountSetup,
+  getRegistrationOptions,
+  loginUser,
+  registerUser,
+  resetUserPassword,
+} from "../services/auth.service.js";
 import { requireAccountType } from "../middleware/auth.middleware.js";
 
 export const authRouter = Router();
@@ -35,6 +41,14 @@ authRouter.post("/login", async (request, response, next) => {
   try {
     const result = await loginUser(request.body);
     response.json(result);
+  } catch (error) {
+    next(error);
+  }
+});
+
+authRouter.post("/reset-password", async (request, response, next) => {
+  try {
+    response.json(await resetUserPassword(request.body));
   } catch (error) {
     next(error);
   }

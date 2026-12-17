@@ -6,6 +6,7 @@ import {
   assertAccountIsNotDeactivated,
   loginUser,
   resolveRegistrationSupervisor,
+  resetUserPassword,
 } from "./auth.service.js";
 
 async function assertLoginRejected(action, expected, expectedReason) {
@@ -172,4 +173,98 @@ test("local login distinguishes unknown users, missing password hashes, and wron
     invalidCredentials,
     "local_password_mismatch",
   );
+});
+
+test("password reset updates a user with a recovery access token without returning it", async () => {
+  const calls = [];
+  const result = await resetUserPassword(
+    { access_token: "recovery-access-token", password: "new-password" },
+    {
+      supabaseUrl: "https://project.supabase.co/",
+      publishableKey: "publishable-key",
+      fetchImpl: async (url, options) => {
+        calls.push({ url, options });
+        return { ok: true, status: 200, json: async () => ({ id: "user-1" }) };
+      },
+    },
+  );
+
+  assert.deepEqual(result, { message: "Your password has been updated." });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "https://project.supabase.co/auth/v1/user");
+  assert.equal(calls[0].options.method, "PATCH");
+  assert.equal(calls[0].options.headers.Authorization, "Bearer recovery-access-token");
+  assert.deepEqual(JSON.parse(calls[0].options.body), { password: "new-password" });
+});
+
+test("password reset verifies token hashes and exchanges PKCE codes before updating", async () => {
+  for (const [recoveryInput, exchangeUrl, exchangeBody] of [
+    [
+      { token_hash: "recovery-hash" },
+      "https://project.supabase.co/auth/v1/verify",
+      { token_hash: "recovery-hash", type: "recovery" },
+    ],
+    [
+      { code: "pkce-code", code_verifier: "pkce-verifier" },
+      "https://project.supabase.co/auth/v1/token?grant_type=pkce",
+      { auth_code: "pkce-code", code_verifier: "pkce-verifier" },
+    ],
+  ]) {
+    const calls = [];
+    await resetUserPassword(
+      { ...recoveryInput, password: "new-password" },
+      {
+        supabaseUrl: "https://project.supabase.co",
+        publishableKey: "publishable-key",
+        fetchImpl: async (url, options) => {
+          calls.push({ url, options });
+          return {
+            ok: true,
+            status: 200,
+            json: async () =>
+              url === exchangeUrl
+                ? { access_token: "verified-recovery-token" }
+                : { id: "user-1" },
+          };
+        },
+      },
+    );
+
+    assert.equal(calls[0].url, exchangeUrl);
+    assert.deepEqual(JSON.parse(calls[0].options.body), exchangeBody);
+    assert.equal(calls[1].options.headers.Authorization, "Bearer verified-recovery-token");
+  }
+});
+
+test("password reset rejects missing token material and expired links with safe errors", async () => {
+  let fetchCalls = 0;
+  const fetchImpl = async () => {
+    fetchCalls += 1;
+    return {
+      ok: false,
+      status: 400,
+      json: async () => ({ code: "otp_expired", message: "sensitive provider detail" }),
+    };
+  };
+  const options = {
+    supabaseUrl: "https://project.supabase.co",
+    publishableKey: "publishable-key",
+    fetchImpl,
+  };
+
+  await assert.rejects(
+    resetUserPassword({ password: "new-password" }, options),
+    {
+      statusCode: 400,
+      message: "The recovery link is missing a valid token. Request a new password reset email.",
+    },
+  );
+  await assert.rejects(
+    resetUserPassword({ token_hash: "expired-hash", password: "new-password" }, options),
+    {
+      statusCode: 400,
+      message: "This recovery link is invalid or has expired. Request a new password reset email.",
+    },
+  );
+  assert.equal(fetchCalls, 1);
 });
