@@ -192,8 +192,10 @@ test("password reset updates a user with a recovery access token without returni
   assert.deepEqual(result, { message: "Your password has been updated." });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, "https://project.supabase.co/auth/v1/user");
-  assert.equal(calls[0].options.method, "PATCH");
+  assert.equal(calls[0].options.method, "PUT");
+  assert.equal(calls[0].options.headers.apikey, "publishable-key");
   assert.equal(calls[0].options.headers.Authorization, "Bearer recovery-access-token");
+  assert.equal(calls[0].options.headers["Content-Type"], "application/json");
   assert.deepEqual(JSON.parse(calls[0].options.body), { password: "new-password" });
 });
 
@@ -232,7 +234,12 @@ test("password reset verifies token hashes and exchanges PKCE codes before updat
 
     assert.equal(calls[0].url, exchangeUrl);
     assert.deepEqual(JSON.parse(calls[0].options.body), exchangeBody);
+    assert.equal(calls[1].url, "https://project.supabase.co/auth/v1/user");
+    assert.equal(calls[1].options.method, "PUT");
+    assert.equal(calls[1].options.headers.apikey, "publishable-key");
     assert.equal(calls[1].options.headers.Authorization, "Bearer verified-recovery-token");
+    assert.equal(calls[1].options.headers["Content-Type"], "application/json");
+    assert.deepEqual(JSON.parse(calls[1].options.body), { password: "new-password" });
   }
 });
 

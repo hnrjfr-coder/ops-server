@@ -449,7 +449,7 @@ export async function resetUserPassword(
 
   await readSupabaseResponse(
     await fetchImpl(`${authUrl}/user`, {
-      method: "PATCH",
+      method: "PUT",
       headers: {
         ...headers,
         Authorization: `Bearer ${recoveryAccessToken}`,
